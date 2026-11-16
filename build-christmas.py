@@ -1,28 +1,30 @@
 #!/usr/bin/env python3
-"""christmas.svg 생성: christmas_tree_v4.py(ASCII 크리스마스 트리)를 README 용 SVG 애니메이션으로 굽는다.
+"""christmas.avif 생성: christmas_tree_v4.py(ASCII 크리스마스 트리)를 README 용 애니메이션 AVIF 로 굽는다.
 
-처음 INTRO 초는 트리가 한 번 쌓이는 인트로(1회), 그 뒤는 트리가 정확히 한 바퀴 도는 루프(무한 반복).
+처음 INTRO 초는 트리가 쌓이는 인트로, 그 뒤는 트리가 정확히 한 바퀴 도는 루프를 LOOPS 번 이어 붙인다.
 루프가 끊김 없이 이어지도록 모든 주기 운동(반짝임, 눈, 불꽃놀이…)의 진동수를 회전 주기의 정수배로 맞췄다.
+AVIF(AV1 동영상)라 <img> 안에서 자동재생·무한반복되고, 브라우저가 동영상처럼 가볍게 튼다.
 
-    pip install pygame-ce numpy
-    python build-christmas.py --face ~/Downloads/116538001.jpg --face-box 60,10,340,290
+    pip install pygame-ce numpy        (+ ffmpeg)
+    python build-christmas.py --face ~/Downloads/116538001.jpg
 """
 import argparse
 import math
-from html import escape
+import os
+import subprocess
 
 import numpy as np
-from PIL import Image
 
 TAU = math.tau
 W, CW, CH = 720, 8, 14
 COLS, ROWS = W // CW, 64            # 90 x 64 글자 칸
 ART_H = ROWS * CH                   # 896 px
-FPS = 10
+FPS = 30
 INTRO = 12.5                        # 인트로 길이(초). 이후 루프
 OM = 0.33                           # 회전 각속도 → 루프 주기 P = 한 바퀴
 P = TAU / OM
 N_LOOP = round(P * FPS)
+LOOPS = 2                           # 인트로 뒤 루프 반복 횟수 (파일이 끝나면 인트로부터 다시). 1회당 약 2.5MB
 
 Y0, Y1, GROUND = -0.95, 1.25, -1.22
 CAM_D, CAM_K, CAM_Y, PITCH = 7.0, 240.0, 0.15, 0.12
@@ -37,6 +39,7 @@ WHITE = (235, 240, 255)
 GOLD = (255, 196, 90)
 RED = (225, 40, 50)
 GREEN = (60, 200, 95)
+MONO = "consolas,menlo,dejavusansmono,couriernew,monospace"
 K_NEEDLE, K_INNER, K_TRUNK, K_GROUND, K_GARLAND, K_BAUBLE, K_LIGHT, K_STAR, K_GIFT = range(9)
 
 
@@ -462,24 +465,29 @@ def frame_grid(scene, sky, t, message):
 
 
 # ═════════════════════════════════════════════════════════════ face badge (왼쪽 위 산타모자 초상화)
+
+# ═════════════════════════════════════════════════════════════ face badge
 class FaceBadge:
-    CW, CH = 5, 9
+    """왼쪽 위 초상화(ASCII): 얼굴이 디코딩되듯 나타나고 산타 모자가 떨어진다."""
+    CW, CH, FS = 5, 9, 9
     FACE_RAMP = " .,:;~-+=*xo%#&WM@"
 
     def __init__(self, pg, path, box, hat_at=(0.45, 0.02), hat_angle=14, hat_w=0.95):
+        self.pg = pg
         cw, ch = self.CW, self.CH
         self.D = D = 260
         self.gc, self.gr = 300 // cw, 400 // ch
         self.ox, self.oy = 0, 26
         self.cx, self.cy = self.gc / 2, self.gr - D / ch / 2 - 1.5
+        self.atlas = make_atlas(pg, self.FS, cw, ch)
         rng = np.random.default_rng(21)
 
-        img = pg.image.load(path)
+        img = pg.image.load(path).convert_alpha()
         if box:
             x0, y0, x1, y1 = box
             img = img.subsurface(pg.Rect(x0, y0, x1 - x0, y1 - y0)).copy()
         fc, fr = D // cw, D // ch
-        a = pg.surfarray.array3d(pg.transform.smoothscale(img.convert(24), (fc, fr))).transpose(1, 0, 2).astype(float)
+        a = pg.surfarray.array3d(pg.transform.smoothscale(img, (fc, fr))).transpose(1, 0, 2).astype(float)
         bg = self._background(a)
         lum = a @ [0.299, 0.587, 0.114] / 255
         lo, hi = np.percentile(lum[~bg], 2), np.percentile(lum[~bg], 98)
@@ -524,13 +532,19 @@ class FaceBadge:
         hl = clip01((hrgb @ [0.299, 0.587, 0.114]) / 255 / np.maximum(alpha, 1e-3))
         hrgb = hrgb / np.maximum(alpha, 1e-3)[..., None]
         self.hat_rgb = np.clip(hrgb * np.where((hl > 0.75)[..., None], 0.85, 1.15), 0, 255)
+        self.hat_fur = hl > 0.75
         dense = np.array([ord(c) - 32 for c in "x*o%#&WM@"])
         self.hat_idx = dense[np.clip(((0.25 + 0.75 * hl) * (len(dense) - 1)).astype(int), 0, len(dense) - 1)]
+
+        self.spark_font = pg.font.SysFont(MONO, 16, bold=True)
         self.sparks = [(rng.random() * TAU, rng.uniform(1.05, 1.4), rng.random() * TAU) for _ in range(22)]
-        self.center = (self.ox + self.cx * cw, self.oy + self.cy * ch)
+        disc = pg.Surface((D + 30, D + 30), pg.SRCALPHA)
+        pg.draw.circle(disc, (6, 8, 18, 235), ((D + 30) // 2,) * 2, R + 6)
+        self.disc = disc
 
     @staticmethod
     def _background(a):
+        """벽 색과 비슷하고 위/옆 가장자리에 이어진 칸."""
         gr, gc = a.shape[:2]
         wall = np.median(np.concatenate([a[0], a[:, 0], a[:, -1]]), 0)
         near = (np.linalg.norm(a - wall, axis=2) < 38) & ((a.max(2) - a.min(2)) < 40)
@@ -551,67 +565,70 @@ class FaceBadge:
             bg = nb
         return bg
 
-    def grid(self, t, ring=True, face=True):
-        """배지 글자 칸. 루프 구간에선 얼굴/모자는 고정 레이어(face=True, ring=False), 링만 매 프레임."""
-        a = t - T["face"]
-        gr, gc = self.gr, self.gc
-        idx, rgb = np.zeros((gr, gc), int), np.zeros((gr, gc, 3))
+    def draw(self, surf, t):
+        pg, a = self.pg, t - T["face"]
         if a < 0:
-            return idx, rgb
-        rng = np.random.default_rng(int(t * 30) + 999)
-        if ring:
-            on = self.ring & (self.ring_ang <= clip01(a / 0.35) * TAU)
-            hl = 0.55 + 0.45 * np.cos(self.ring_ang - q(2.5) * t) ** 8
-            idx[on] = np.where(hl[on] > 0.8, ord("*") - 32, ord("o") - 32)
-            rgb[on] = np.array([255, 210, 110.]) * (0.3 + 0.9 * hl[on, None])
-        if face:
-            age = a - self.reveal
-            shown = self.face_cells & (age > 0)
-            settled = shown & (age > 0.28)
-            scramble = shown & ~settled
-            idx[settled] = self.face_idx[settled]
-            rgb[settled] = self.face_rgb[settled]
-            n = int(scramble.sum())
-            if n:
-                idx[scramble] = rng.integers(1, 95, n)
-                mix = clip01(age[scramble] / 0.28)[:, None]
-                rgb[scramble] = np.array([150, 255, 190.]) * (1 - mix) + self.face_rgb[scramble] * mix
-            ah = a - 0.95
-            if ah > 0:
-                drop = int(round((1 - float(bounce(ah / 0.7))) * gr))
-                src = np.roll(self.hat_cells, -drop, 0)
-                if drop:
-                    src[gr - drop:] = False
-                ys, xs = np.nonzero(src)
-                ok = ys + drop < gr
-                ys, xs = ys[ok], xs[ok]
-                idx[ys, xs] = self.hat_idx[ys + drop, xs]
-                rgb[ys, xs] = self.hat_rgb[ys + drop, xs]
-        return idx, rgb
+            return
+        cw, ch, gr, gc = self.CW, self.CH, self.gr, self.gc
+        sx, sy = self.ox, self.oy + 3 * math.sin(q(2.2) * t)
+        ccx, ccy = sx + self.cx * cw, sy + self.cy * ch
+        rng = np.random.default_rng(int(t * FPS) + 999)
 
-    def disc(self, t):
-        a = clip01((t - T["face"]) / 0.3)
-        if a <= 0:
-            return ""
-        cx, cy = self.center
-        return f'<circle cx="{cx:g}" cy="{cy:g}" r="{self.D / 2 + 6:g}" fill="#060812" fill-opacity="{0.92 * a:.2f}"/>'
+        disc = self.disc.copy()
+        disc.set_alpha(int(255 * min(1.0, a / 0.3)))
+        surf.blit(disc, disc.get_rect(center=(ccx, ccy)))
 
-    def sparkles(self, t):
-        ah = t - T["face"] - 0.95 - 0.7
-        if ah <= 0:
-            return ""
-        cx, cy = self.center
-        out = []
-        for p0, rr, tw in self.sparks:
-            ang = p0 + q(0.4) * t
-            b = 0.5 + 0.5 * math.sin(q(5) * t + tw)
-            if b < 0.35:
-                continue
-            col = hexc((255, 200 + 55 * b, 120 + 100 * b))
-            x, y = cx + math.cos(ang) * self.D / 2 * rr, cy + math.sin(ang) * self.D / 2 * rr
-            out.append(f'<text class="s" x="{x:.0f}" y="{y + 5:.0f}" fill="#{col}" fill-opacity="{min(1, ah * 2) * b:.1f}">'
-                       f'{"*" if b > 0.8 else "+"}</text>')
-        return "".join(out)
+        idx, rgb = np.zeros((gr, gc), int), np.zeros((gr, gc, 3))
+        on = self.ring & (self.ring_ang <= clip01(a / 0.35) * TAU)
+        hl = 0.55 + 0.45 * np.cos(self.ring_ang - q(2.5) * t) ** 8
+        idx[on] = np.where(hl[on] > 0.8, ord("*") - 32, ord("o") - 32)
+        rgb[on] = np.array([255, 210, 110.]) * (0.3 + 0.9 * hl[on, None])
+
+        age = a - self.reveal
+        shown = self.face_cells & (age > 0)
+        settled = shown & (age > 0.28)
+        scramble = shown & ~settled
+        idx[settled] = self.face_idx[settled]
+        rgb[settled] = self.face_rgb[settled]
+        n = int(scramble.sum())
+        if n:
+            idx[scramble] = rng.integers(1, 95, n)
+            mix = clip01(age[scramble] / 0.28)[:, None]
+            rgb[scramble] = np.array([150, 255, 190.]) * (1 - mix) + self.face_rgb[scramble] * mix
+
+        ah = a - 0.95
+        if ah > 0:
+            drop = int(round((1 - float(bounce(ah / 0.7))) * gr))
+            src = np.roll(self.hat_cells, -drop, 0)
+            if drop:
+                src[gr - drop:] = False
+            ys, xs = np.nonzero(src)
+            ok = ys + drop < gr
+            ys, xs = ys[ok], xs[ok]
+            idx[ys, xs] = self.hat_idx[ys + drop, xs]
+            rgb[ys, xs] = self.hat_rgb[ys + drop, xs]
+            if ah > 0.7:                                  # 착지 후 털이 반짝
+                fur = self.hat_fur & self.hat_cells & (rng.random((gr, gc)) < 0.06)
+                idx[fur] = ord("*") - 32
+                rgb[fur] = (255, 255, 255)
+
+        img = rasterize(self.atlas, idx, rgb)
+        layer = pg.image.frombuffer(img.tobytes(), (gc * cw, gr * ch), "RGB")
+        glow = pg.transform.smoothscale(pg.transform.smoothscale(layer, (gc // 4, gr // 4)), layer.get_size())
+        glow.fill((150, 150, 150), special_flags=pg.BLEND_MULT)
+        surf.blit(glow, (sx, sy), special_flags=pg.BLEND_ADD)
+        surf.blit(layer, (sx, sy), special_flags=pg.BLEND_ADD)
+
+        if ah > 0.7:                                      # 배지 주위를 도는 반짝이
+            R = self.D / 2
+            for p0, rr, tw in self.sparks:
+                ang = p0 + q(0.4) * t
+                b = 0.5 + 0.5 * math.sin(q(5) * t + tw)
+                if b < 0.35:
+                    continue
+                g = self.spark_font.render("*" if b > 0.8 else "+", True, (255, int(200 + 55 * b), int(120 + 100 * b)))
+                g.set_alpha(int(255 * min(1, (ah - 0.7) * 2) * b))
+                surf.blit(g, g.get_rect(center=(ccx + math.cos(ang) * R * rr, ccy + math.sin(ang) * R * rr)))
 
 
 def make_santa_hat(pg, width):
@@ -644,114 +661,103 @@ def make_santa_hat(pg, width):
 
 
 # ═════════════════════════════════════════════════════════════ SVG
-def hexc(rgb):
-    return "".join("%02x" % int(min(255, v)) for v in rgb)
+
+# ═════════════════════════════════════════════════════════════ renderer
+def make_atlas(pg, size, cw, ch):
+    font = pg.font.SysFont(MONO, size, bold=True)
+    atlas = []
+    for code in range(32, 127):
+        s = pg.Surface((cw, ch))
+        g = font.render(chr(code), True, (255, 255, 255))
+        s.blit(g, ((cw - g.get_width()) // 2, (ch - g.get_height()) // 2))
+        atlas.append(pg.surfarray.array3d(s)[:, :, 0].T / 255.0)
+    return np.stack(atlas).astype(np.float32)                     # glyph, CH, CW
 
 
-CLS = [f"{i:x}" for i in range(128)]                                  # 팔레트 색 = CSS 클래스 .c0 ~ .c7f
+def rasterize(atlas, ci, rgb, bg=None):
+    r, c = ci.shape
+    _, ch, cw = atlas.shape
+    img = atlas[ci][..., None] * rgb[:, :, None, None, :].astype(np.float32)
+    img = img.transpose(0, 2, 1, 3, 4).reshape(r * ch, c * cw, 3)
+    if bg is not None:
+        img = img + bg
+    return np.clip(img, 0, 255).astype(np.uint8)
 
 
-def make_palette(rgbs):
-    """모든 프레임의 글자 색을 len(CLS) 색 팔레트로."""
-    px = np.concatenate([c.reshape(-1, 3) for c in rgbs])
-    px = np.clip(px[px.max(1) >= 8], 0, 255).astype(np.uint8)
-    im = Image.fromarray(px[None]).quantize(len(CLS), kmeans=3)
-    return np.array(im.getpalette()[:3 * len(CLS)], float).reshape(-1, 3)
+class Renderer:
+    def __init__(self, pg, handle):
+        self.pg = pg
+        self.atlas = make_atlas(pg, 13, CW, CH)
+        yy = np.linspace(0, 1, ART_H)[:, None, None]
+        xx = np.linspace(-1, 1, W)[None, :, None]
+        vign = 1 - 0.35 * (xx ** 2) * (0.6 + yy)
+        self.bg = ((np.array([5, 7, 18.]) * (1 - yy) + np.array([14, 18, 36.]) * yy) * vign).astype(np.float32)
+        self.handle = pg.font.SysFont(MONO, 13, bold=True).render(handle, True, (176, 168, 196))
 
+    def frame(self, scene, sky, t, message):
+        pg = self.pg
+        gch, gcol, gem = frame_grid(scene, sky, t, message)
+        img = rasterize(self.atlas, gch, gcol, self.bg)
+        art = pg.image.frombuffer(img.tobytes(), (W, ART_H), "RGB").copy()
 
-def layer(idx, rgb, pal, cw, ch, x0, y0, glow=None):
-    """글자 칸 → 팔레트 색마다 <text> 하나. 글자는 x/y 목록으로 칸에 정확히 꽂는다(폰트 폭과 무관).
-    프레임당 요소가 수십 개뿐이라 브라우저가 가볍게 그린다."""
-    idx = np.where(rgb.max(2) >= 8, idx, 0)
-    k = ((rgb[..., None, :] - pal) ** 2).sum(-1).argmin(-1)
-    glow = np.zeros(idx.shape, bool) if glow is None else glow
-    base = round(ch * 0.78)
-
-    def texts(mask):
-        out = []
-        for c in np.unique(k[mask]):
-            r, cc = np.nonzero(mask & (k == c))
-            txt = escape("".join(chr(32 + v) for v in idx[r, cc]), quote=False)
-            d = np.diff(r) * ch                                         # 같은 줄이면 0, 끝의 0 들은 생략 가능
-            dy = " ".join(map(str, d[:np.flatnonzero(d)[-1] + 1])) if d.any() else ""
-            out.append(f'<text class="c{CLS[c]}" x="{" ".join(str(x0 + v * cw) for v in cc)}" '
-                       f'y="{y0 + r[0] * ch + base}"' + (f' dy="0 {dy}"' if dy else "") + f'>{txt}</text>')
-        return "".join(out)
-
-    lit = texts((idx > 0) & glow)
-    return texts((idx > 0) & ~glow) + (f'<g filter="url(#glow)">{lit}</g>' if lit else "")
+        # bloom: 발광 칸을 두 반경으로 흐려서 더한다
+        e = np.ascontiguousarray(np.clip(gcol * gem[..., None] * 1.1, 0, 255).astype(np.uint8))
+        es = pg.image.frombuffer(e.tobytes(), (COLS, ROWS), "RGB")
+        for div, gain in ((2, 0.9), (4, 0.45)):
+            small = pg.transform.smoothscale(es, (COLS // div, ROWS // div))
+            small = pg.transform.smoothscale(small, (W // 8, ART_H // 8))
+            big = pg.transform.smoothscale(small, (W, ART_H))
+            big.fill((int(255 * gain),) * 3, special_flags=pg.BLEND_MULT)
+            art.blit(big, (0, 0), special_flags=pg.BLEND_ADD)
+        art.blit(self.handle, (16, (ROWS - 3) * CH))               # 아이디: 문구와 같은 줄, 왼쪽 아래
+        return art
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--face", help="얼굴 사진 (없으면 배지 없이)")
-    ap.add_argument("--face-box", help="사진에서 얼굴 영역 x0,y0,x1,y1")
+    ap.add_argument("--face-box", help="사진에서 쓸 영역 x0,y0,x1,y1 (기본: 사진 전체)")
     ap.add_argument("--handle", default="@htjworld")
     ap.add_argument("--message", default="MERRY CHRISTMAS")
-    ap.add_argument("--out", default="christmas.svg")
+    ap.add_argument("--out", default="christmas.avif")
+    ap.add_argument("--crf", type=int, default=50, help="클수록 작고 흐림 (55 까지는 글자가 멀쩡)")
     args = ap.parse_args()
 
+    os.environ["SDL_VIDEODRIVER"] = "dummy"
+    import pygame as pg
+    pg.init()
+    pg.display.set_mode((1, 1))
     scene, sky = Scene(), Sky()
-    badge = None
-    if args.face:
-        import pygame as pg
-        pg.init()
-        box = tuple(int(v) for v in args.face_box.split(",")) if args.face_box else None
-        badge = FaceBadge(pg, args.face, box)
+    rend = Renderer(pg, args.handle)
+    box = tuple(int(v) for v in args.face_box.split(",")) if args.face_box else None
+    badge = FaceBadge(pg, args.face, box) if args.face else None
+    canvas = pg.Surface((W, ART_H))
+
+    def compose(t):
+        canvas.blit(rend.frame(scene, sky, t, args.message), (0, 0))
+        if badge:
+            badge.draw(canvas, t)
+        if t < 0.25:
+            veil = pg.Surface((W, ART_H))
+            veil.set_alpha(int(255 * (1 - t / 0.25)))
+            canvas.blit(veil, (0, 0))
+        return canvas
 
     n_intro = round(INTRO * FPS)
-    times = [i / FPS for i in range(n_intro)] + [INTRO + j * P / N_LOOP for j in range(N_LOOP)]
-    grids = []
-    for t in times:
-        gch, gcol, gem = frame_grid(scene, sky, t, args.message)
-        grids.append((gch, gcol, gem >= 0.4, badge.grid(t, ring=True, face=t < INTRO) if badge else None))
-    sgrid = badge.grid(INTRO, ring=False) if badge else None      # 루프 동안 고정: 얼굴+모자
-    pal = make_palette([g[1][g[0] > 0] for g in grids] + ([sgrid[1][sgrid[0] > 0]] if badge else []))
-
-    # 안 보이는 프레임은 display:none 으로 아예 빼야 안 버벅인다 (opacity:0 은 숨긴 프레임까지 매 틱 다시 계산).
-    # SMIL <set>/<animate> 는 README 의 <img> 안에서도 모든 브라우저가 돌린다.
-    def shown(i, t):
-        if i < n_intro:                                           # 인트로: 한 번
-            return f'<set attributeName="display" to="inline" begin="{t:.1f}s" dur="{1.02 / FPS:.3f}s"/>'
-        return (f'<animate attributeName="display" values="inline;none" keyTimes="0;{1.02 / N_LOOP:.5f}" '
-                f'calcMode="discrete" dur="{P:.4f}s" begin="{t:.4f}s" repeatCount="indefinite"/>')
-
-    tree, over = [], []                       # 프레임별: 트리층 / 배지층(원판 위)
-    for i, (t, (gch, gcol, glow, bgrid)) in enumerate(zip(times, grids)):
-        tree.append(f'<g display="none">{shown(i, t)}{layer(gch, gcol, pal, CW, CH, 0, 0, glow)}</g>')
-        if badge:
-            b = ((badge.disc(t) if t < INTRO else "") + badge.sparkles(t)
-                 + f'<g class="bf">{layer(*bgrid, pal, badge.CW, badge.CH, badge.ox, badge.oy)}</g>')
-            over.append(f'<g display="none">{shown(i, t)}<g class="bob">{b}</g></g>')
-
-    static_disc = static_face = ""
-    if badge:
-        on = f'<set attributeName="display" to="inline" begin="{INTRO}s"/>'
-        static_disc = f'<g display="none">{on}<g class="bob">{badge.disc(INTRO)}</g></g>'
-        static_face = (f'<g display="none">{on}<g class="bob"><g class="bf">'
-                       f'{layer(*sgrid, pal, badge.CW, badge.CH, badge.ox, badge.oy)}</g></g></g>')
-
-    css = (f"text{{font:bold 13px Consolas,Menlo,'DejaVu Sans Mono',monospace}}"
-           f".bf text{{font-size:9px}}.s{{font-size:16px;text-anchor:middle}}"
-           + "".join(f".c{c}{{fill:#{hexc(v)}}}" for c, v in zip(CLS, pal))
-           + f".bob{{animation:bob {math.pi / 2.2:.3f}s ease-in-out infinite alternate}}"
-           f"@keyframes bob{{from{{transform:translateY(-3px)}}to{{transform:translateY(3px)}}}}")
-    nl = "\n"
-    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {ART_H}" width="{W}" height="{ART_H}">
-<style>{css}</style>
-<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#050712"/><stop offset="1" stop-color="#0e1224"/></linearGradient>
-<radialGradient id="vg" cx=".5" cy=".4" r=".75"><stop offset=".6" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity=".45"/></radialGradient>
-<filter id="glow" x="-5%" y="-5%" width="110%" height="110%"><feGaussianBlur stdDeviation="4"/><feMerge><feMergeNode/><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>
-<rect width="{W}" height="{ART_H}" fill="url(#bg)"/><rect width="{W}" height="{ART_H}" fill="url(#vg)"/>
-{nl.join(tree)}
-{static_disc}
-{nl.join(over)}
-{static_face}
-<text x="16" y="{(ROWS - 3) * CH + 11}" fill="#b0a8c4">{escape(args.handle)}</text>
-</svg>
-"""
-    open(args.out, "w", encoding="utf-8").write(svg)
-    print(f"{args.out}: {len(times)} frames (intro {INTRO}s + loop {P:.2f}s), {len(svg) / 1e6:.1f} MB")
+    # 루프 구간은 같은 시각을 반복하므로 매번 똑같은 프레임이 나온다
+    times = [i / FPS for i in range(n_intro)] + [INTRO + (j % N_LOOP) * P / N_LOOP for j in range(LOOPS * N_LOOP)]
+    ff = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                           "-s", f"{W}x{ART_H}", "-r", str(FPS), "-i", "-",
+                           "-c:v", "libsvtav1", "-preset", "5", "-crf", str(args.crf), "-pix_fmt", "yuv420p",
+                           "-loop", "0", "-f", "avif", args.out], stdin=subprocess.PIPE)
+    for i, t in enumerate(times):
+        ff.stdin.write(pg.image.tobytes(compose(t), "RGB"))
+        if i % (FPS * 5) == 0:
+            print(f"\r{i / FPS:5.1f}s / {len(times) / FPS:.0f}s", end="", flush=True)
+    ff.stdin.close()
+    if ff.wait():
+        raise SystemExit("ffmpeg failed")
+    print(f"\n{args.out}: intro {INTRO}s + loop {P:.2f}s x {LOOPS}, {os.path.getsize(args.out) / 1e6:.1f} MB")
 
 
 if __name__ == "__main__":
