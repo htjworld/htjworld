@@ -5,12 +5,9 @@
 루프가 끊김 없이 이어지도록 모든 주기 운동(반짝임, 눈, 불꽃놀이…)의 진동수를 회전 주기의 정수배로 맞췄다.
 
     pip install pygame-ce numpy
-    python build-christmas.py --face ~/Downloads/116538001.jpg --face-box 95,45,305,255
+    python build-christmas.py --face ~/Downloads/116538001.jpg --face-box 60,10,340,290
 """
 import argparse
-import base64
-import io
-import itertools
 import math
 from html import escape
 
@@ -651,34 +648,38 @@ def hexc(rgb):
     return "".join("%02x" % int(min(255, v)) for v in rgb)
 
 
-_pid = itertools.count()
+CLS = [f"{i:x}" for i in range(128)]                                  # 팔레트 색 = CSS 클래스 .c0 ~ .c7f
 
 
-def layer(idx, rgb, cw, ch, x0, y0, glow=None):
-    """글자 칸 → SVG. 글자는 줄마다 <text>(흰 글자, textLength 로 칸 폭 고정),
-    색은 칸당 1px 짜리 작은 PNG 를 칸 크기로 늘린 패턴으로 칠한다(글자마다 fill 을 다는 것보다 훨씬 작다)."""
-    idx = np.where(rgb.max(2) >= 8, idx, 0)                       # 안 보이는 글자는 버림
-    if not idx.any():
-        return ""
-    pid = f"p{next(_pid)}"
-    h, w = idx.shape
-    im = Image.fromarray(np.where(idx[..., None] > 0, np.clip(rgb, 0, 255), 0).astype(np.uint8)).quantize(64)
-    buf = io.BytesIO()
-    im.save(buf, "PNG", optimize=True)
-    out = [f'<pattern id="{pid}" patternUnits="userSpaceOnUse" x="{x0}" y="{y0}" width="{w * cw}" height="{h * ch}">'
-           f'<image width="{w * cw}" height="{h * ch}" preserveAspectRatio="none" '
-           f'href="data:image/png;base64,{base64.b64encode(buf.getvalue()).decode()}"/></pattern>']
-    parts = [(idx, "")] if glow is None else [(np.where(glow, 0, idx), ""), (np.where(glow, idx, 0), ' filter="url(#glow)"')]
-    for part, extra in parts:
-        rows = []
-        for r in np.nonzero(part.any(1))[0]:
-            cs = np.nonzero(part[r])[0]
-            a, b = cs[0], cs[-1] + 1
-            txt = escape("".join(chr(32 + k) for k in part[r, a:b]), quote=False)
-            rows.append(f'<text x="{x0 + a * cw}" y="{y0 + r * ch + round(ch * 0.78)}" textLength="{(b - a) * cw}">{txt}</text>')
-        if rows:
-            out.append(f'<g fill="url(#{pid})"{extra}>{"".join(rows)}</g>')
-    return "".join(out)
+def make_palette(rgbs):
+    """모든 프레임의 글자 색을 len(CLS) 색 팔레트로."""
+    px = np.concatenate([c.reshape(-1, 3) for c in rgbs])
+    px = np.clip(px[px.max(1) >= 8], 0, 255).astype(np.uint8)
+    im = Image.fromarray(px[None]).quantize(len(CLS), kmeans=3)
+    return np.array(im.getpalette()[:3 * len(CLS)], float).reshape(-1, 3)
+
+
+def layer(idx, rgb, pal, cw, ch, x0, y0, glow=None):
+    """글자 칸 → 팔레트 색마다 <text> 하나. 글자는 x/y 목록으로 칸에 정확히 꽂는다(폰트 폭과 무관).
+    프레임당 요소가 수십 개뿐이라 브라우저가 가볍게 그린다."""
+    idx = np.where(rgb.max(2) >= 8, idx, 0)
+    k = ((rgb[..., None, :] - pal) ** 2).sum(-1).argmin(-1)
+    glow = np.zeros(idx.shape, bool) if glow is None else glow
+    base = round(ch * 0.78)
+
+    def texts(mask):
+        out = []
+        for c in np.unique(k[mask]):
+            r, cc = np.nonzero(mask & (k == c))
+            txt = escape("".join(chr(32 + v) for v in idx[r, cc]), quote=False)
+            d = np.diff(r) * ch                                         # 같은 줄이면 0, 끝의 0 들은 생략 가능
+            dy = " ".join(map(str, d[:np.flatnonzero(d)[-1] + 1])) if d.any() else ""
+            out.append(f'<text class="c{CLS[c]}" x="{" ".join(str(x0 + v * cw) for v in cc)}" '
+                       f'y="{y0 + r[0] * ch + base}"' + (f' dy="0 {dy}"' if dy else "") + f'>{txt}</text>')
+        return "".join(out)
+
+    lit = texts((idx > 0) & glow)
+    return texts((idx > 0) & ~glow) + (f'<g filter="url(#glow)">{lit}</g>' if lit else "")
 
 
 def main():
@@ -698,41 +699,45 @@ def main():
         box = tuple(int(v) for v in args.face_box.split(",")) if args.face_box else None
         badge = FaceBadge(pg, args.face, box)
 
-    times = [i / FPS for i in range(round(INTRO * FPS))] + [INTRO + j * P / N_LOOP for j in range(N_LOOP)]
-    tree, over = [], []                       # 프레임별: 트리층 / 배지층(원판 위)
-    for i, t in enumerate(times):
+    n_intro = round(INTRO * FPS)
+    times = [i / FPS for i in range(n_intro)] + [INTRO + j * P / N_LOOP for j in range(N_LOOP)]
+    grids = []
+    for t in times:
         gch, gcol, gem = frame_grid(scene, sky, t, args.message)
-        g = layer(gch, gcol, CW, CH, 0, 0, glow=gem >= 0.4)
-        b = ""
+        grids.append((gch, gcol, gem >= 0.4, badge.grid(t, ring=True, face=t < INTRO) if badge else None))
+    sgrid = badge.grid(INTRO, ring=False) if badge else None      # 루프 동안 고정: 얼굴+모자
+    pal = make_palette([g[1][g[0] > 0] for g in grids] + ([sgrid[1][sgrid[0] > 0]] if badge else []))
+
+    # 안 보이는 프레임은 display:none 으로 아예 빼야 안 버벅인다 (opacity:0 은 숨긴 프레임까지 매 틱 다시 계산).
+    # SMIL <set>/<animate> 는 README 의 <img> 안에서도 모든 브라우저가 돌린다.
+    def shown(i, t):
+        if i < n_intro:                                           # 인트로: 한 번
+            return f'<set attributeName="display" to="inline" begin="{t:.1f}s" dur="{1.02 / FPS:.3f}s"/>'
+        return (f'<animate attributeName="display" values="inline;none" keyTimes="0;{1.02 / N_LOOP:.5f}" '
+                f'calcMode="discrete" dur="{P:.4f}s" begin="{t:.4f}s" repeatCount="indefinite"/>')
+
+    tree, over = [], []                       # 프레임별: 트리층 / 배지층(원판 위)
+    for i, (t, (gch, gcol, glow, bgrid)) in enumerate(zip(times, grids)):
+        tree.append(f'<g display="none">{shown(i, t)}{layer(gch, gcol, pal, CW, CH, 0, 0, glow)}</g>')
         if badge:
-            intro = t < INTRO
-            idx, rgb = badge.grid(t, ring=True, face=intro)
-            b = (badge.disc(t) if intro else "") + f'<g class="bf">{layer(idx, rgb, badge.CW, badge.CH, badge.ox, badge.oy)}</g>' + badge.sparkles(t)
-        if i < INTRO * FPS:
-            attr = f'class="i" style="animation-delay:{t:.1f}s"'
-        else:
-            attr = f'class="l" style="animation-delay:{t:.3f}s"'
-        tree.append(f"<g {attr}>{g}</g>")
-        over.append(f'<g {attr}><g class="bob">{b}</g></g>' if b else "")
+            b = ((badge.disc(t) if t < INTRO else "") + badge.sparkles(t)
+                 + f'<g class="bf">{layer(*bgrid, pal, badge.CW, badge.CH, badge.ox, badge.oy)}</g>')
+            over.append(f'<g display="none">{shown(i, t)}<g class="bob">{b}</g></g>')
 
     static_disc = static_face = ""
-    if badge:                                 # 루프 동안 고정: 원판, 얼굴+모자
-        idx, rgb = badge.grid(INTRO, ring=False)
-        static_disc = f'<g class="st"><g class="bob">{badge.disc(INTRO)}</g></g>'
-        static_face = (f'<g class="st"><g class="bob"><g class="bf">'
-                       f'{layer(idx, rgb, badge.CW, badge.CH, badge.ox, badge.oy)}</g></g></g>')
+    if badge:
+        on = f'<set attributeName="display" to="inline" begin="{INTRO}s"/>'
+        static_disc = f'<g display="none">{on}<g class="bob">{badge.disc(INTRO)}</g></g>'
+        static_face = (f'<g display="none">{on}<g class="bob"><g class="bf">'
+                       f'{layer(*sgrid, pal, badge.CW, badge.CH, badge.ox, badge.oy)}</g></g></g>')
 
-    pct = 100 / N_LOOP
-    css = (f"text{{font:bold 13px Consolas,Menlo,'DejaVu Sans Mono',monospace;white-space:pre}}"
-           f"image{{image-rendering:pixelated}}.bf text{{font-size:9px}}.s{{font-size:16px;text-anchor:middle}}"
-           f".i,.l,.st{{opacity:0}}"
-           f".i{{animation:i {1 / FPS}s steps(1)}}@keyframes i{{0%,100%{{opacity:1}}}}"
-           f".l{{animation:l {P:.3f}s steps(1,end) infinite}}@keyframes l{{0%{{opacity:1}}{pct:.4f}%,100%{{opacity:0}}}}"
-           f".st{{animation:st 1s steps(1,end) {INTRO}s forwards}}@keyframes st{{0%,100%{{opacity:1}}}}"
-           f".bob{{animation:bob {math.pi / 2.2:.3f}s ease-in-out infinite alternate}}"
+    css = (f"text{{font:bold 13px Consolas,Menlo,'DejaVu Sans Mono',monospace}}"
+           f".bf text{{font-size:9px}}.s{{font-size:16px;text-anchor:middle}}"
+           + "".join(f".c{c}{{fill:#{hexc(v)}}}" for c, v in zip(CLS, pal))
+           + f".bob{{animation:bob {math.pi / 2.2:.3f}s ease-in-out infinite alternate}}"
            f"@keyframes bob{{from{{transform:translateY(-3px)}}to{{transform:translateY(3px)}}}}")
     nl = "\n"
-    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" viewBox="0 0 {W} {ART_H}" width="{W}" height="{ART_H}">
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {ART_H}" width="{W}" height="{ART_H}">
 <style>{css}</style>
 <defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#050712"/><stop offset="1" stop-color="#0e1224"/></linearGradient>
 <radialGradient id="vg" cx=".5" cy=".4" r=".75"><stop offset=".6" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity=".45"/></radialGradient>
@@ -740,11 +745,11 @@ def main():
 <rect width="{W}" height="{ART_H}" fill="url(#bg)"/><rect width="{W}" height="{ART_H}" fill="url(#vg)"/>
 {nl.join(tree)}
 {static_disc}
-{nl.join(o for o in over if o)}
+{nl.join(over)}
 {static_face}
 <text x="16" y="{(ROWS - 3) * CH + 11}" fill="#b0a8c4">{escape(args.handle)}</text>
 </svg>
-'''
+"""
     open(args.out, "w", encoding="utf-8").write(svg)
     print(f"{args.out}: {len(times)} frames (intro {INTRO}s + loop {P:.2f}s), {len(svg) / 1e6:.1f} MB")
 

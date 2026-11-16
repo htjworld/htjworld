@@ -1,5 +1,5 @@
 <p align="center">
-<img src="./christmas.svg" alt="ASCII Christmas tree — MERRY CHRISTMAS @htjworld" width="680">
+<img src="./christmas.svg" alt="ASCII Christmas tree — MERRY CHRISTMAS @htjworld">
 </p>
 
 <!--MERGE-STICKERS:START-->
