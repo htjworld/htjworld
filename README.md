@@ -1,6 +1,4 @@
-<p align="center">
-<img src="./christmas.avif" alt="ASCII Christmas tree — MERRY CHRISTMAS @htjworld">
-</p>
+<p align="center">sup world</p>
 
 <!--MERGE-STICKERS:START-->
 <p align="center"><br>
